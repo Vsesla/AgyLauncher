@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -21,6 +22,68 @@ std::string WideToUtf8(const std::wstring& wide) {
     std::string result(static_cast<size_t>(size), '\0');
     WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), result.data(), size, nullptr, nullptr);
     return result;
+}
+
+std::wstring Utf8ToWide(const std::string& utf8) {
+    if (utf8.empty()) return {};
+    int size = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (size <= 0) return {};
+    std::wstring result(static_cast<size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), result.data(), size);
+    return result;
+}
+
+fs::path GetLastLocationFilePath() {
+    wchar_t localAppData[MAX_PATH]{};
+    DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        return fs::path(localAppData) / L"AgyLauncher" / L"last_dir.txt";
+    }
+    std::error_code ec;
+    fs::path tempDir = fs::temp_directory_path(ec);
+    if (!ec && !tempDir.empty()) {
+        return tempDir / L"AgyLauncher_last_dir.txt";
+    }
+    return fs::path(L"last_dir.txt");
+}
+
+fs::path LoadLastLocation() {
+    fs::path stateFile = GetLastLocationFilePath();
+    std::ifstream in(stateFile, std::ios::binary);
+    if (!in.is_open()) {
+        return {};
+    }
+
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    while (!content.empty() && (content.back() == '\n' || content.back() == '\r')) {
+        content.pop_back();
+    }
+    if (content.empty()) {
+        return {};
+    }
+
+    fs::path savedPath(Utf8ToWide(content));
+    std::error_code ec;
+    if (fs::exists(savedPath, ec) && !ec && fs::is_directory(savedPath, ec) && !ec) {
+        return savedPath;
+    }
+    return {};
+}
+
+void SaveLastLocation(const fs::path& dir) {
+    if (dir.empty()) return;
+    fs::path stateFile = GetLastLocationFilePath();
+    std::error_code ec;
+    if (stateFile.has_parent_path()) {
+        fs::create_directories(stateFile.parent_path(), ec);
+    }
+
+    std::ofstream out(stateFile, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        return;
+    }
+    std::string utf8 = WideToUtf8(dir.wstring());
+    out.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
 }
 
 void ClearScreen() {
@@ -129,6 +192,7 @@ enum class KeyAction {
     Enter,
     Back,
     OpenAgy,
+    OpenLast,
     NewFolder,
     Drives,
     Quit
@@ -166,6 +230,7 @@ KeyAction ReadMenuKey() {
             case VK_BACK:   return KeyAction::Back;
             case VK_ESCAPE: return KeyAction::Quit;
             case 'O':       return KeyAction::OpenAgy;
+            case 'L':       return KeyAction::OpenLast;
             case 'N':       return KeyAction::NewFolder;
             case 'D':       return KeyAction::Drives;
             case 'Q':       return KeyAction::Quit;
@@ -183,7 +248,10 @@ struct DriveChoice {
 
 DriveChoice ChooseDrive() {
     auto drives = GetAvailableDrives();
-    if (drives.empty()) {
+    fs::path lastDir = LoadLastLocation();
+    bool hasLastDir = !lastDir.empty();
+
+    if (drives.empty() && !hasLastDir) {
         ClearScreen();
         std::cout << "Не найдено ни одного доступного диска.\n";
         std::cout << "Нажмите любую клавишу для выхода...\n";
@@ -191,40 +259,60 @@ DriveChoice ChooseDrive() {
         return {{}, false, true};
     }
 
+    int fixedCount = hasLastDir ? 1 : 0;
+    int totalItems = fixedCount + static_cast<int>(drives.size());
     int selected = 0;
+
     while (true) {
         ClearScreen();
         SetConsoleColor(FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
         std::cout << "=== Agy Launcher: Выбор диска ===\n\n";
         ResetConsoleColor();
 
-        for (size_t i = 0; i < drives.size(); ++i) {
-            if (static_cast<int>(i) == selected) {
+        for (int i = 0; i < totalItems; ++i) {
+            std::string label;
+            if (hasLastDir && i == 0) {
+                label = "[*] Последнее место: " + WideToUtf8(lastDir.wstring());
+            } else {
+                const fs::path& drive = drives[i - fixedCount];
+                label = WideToUtf8(drive.wstring()) + "  (" + DescribeDriveType(drive) + ")";
+            }
+
+            if (i == selected) {
                 SetConsoleColor(BACKGROUND_BLUE | FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
-                std::cout << " > " << WideToUtf8(drives[i].wstring())
-                          << "  (" << DescribeDriveType(drives[i]) << ") ";
+                std::cout << " > " << label << " ";
                 ResetConsoleColor();
                 std::cout << "\n";
             } else {
-                std::cout << "   " << WideToUtf8(drives[i].wstring())
-                          << "  (" << DescribeDriveType(drives[i]) << ")\n";
+                std::cout << "   " << label << "\n";
             }
         }
 
         std::cout << "\nУправление:\n";
-        std::cout << "  [Вверх/Вниз] - выбор   [Enter] - открыть диск (папки)\n";
+        std::cout << "  [Вверх/Вниз] - выбор   [Enter] - открыть выбранное\n";
         std::cout << "  [O] - открыть agy прямо в выбранном диске\n";
+        if (hasLastDir) {
+            std::cout << "  [L] - открыть agy в последнем месте\n";
+        }
         std::cout << "  [Q / Esc] - выход\n";
 
         KeyAction action = ReadMenuKey();
         if (action == KeyAction::Up) {
-            selected = (selected - 1 + static_cast<int>(drives.size())) % static_cast<int>(drives.size());
+            selected = (selected - 1 + totalItems) % totalItems;
         } else if (action == KeyAction::Down) {
-            selected = (selected + 1) % static_cast<int>(drives.size());
+            selected = (selected + 1) % totalItems;
         } else if (action == KeyAction::Enter) {
-            return {drives[selected], false, false};
+            if (hasLastDir && selected == 0) {
+                return {lastDir, true, false};
+            }
+            return {drives[selected - fixedCount], false, false};
         } else if (action == KeyAction::OpenAgy) {
-            return {drives[selected], true, false};
+            if (hasLastDir && selected == 0) {
+                return {lastDir, true, false};
+            }
+            return {drives[selected - fixedCount], true, false};
+        } else if (action == KeyAction::OpenLast && hasLastDir) {
+            return {lastDir, true, false};
         } else if (action == KeyAction::Quit) {
             return {{}, false, true};
         }
@@ -320,6 +408,8 @@ bool LaunchAgyInDirectory(const fs::path& targetDir) {
         WaitForAnyKey();
         return false;
     }
+
+    SaveLastLocation(targetDir);
 
     WaitForSingleObject(pi.hProcess, INFINITE);
     CloseHandle(pi.hProcess);
