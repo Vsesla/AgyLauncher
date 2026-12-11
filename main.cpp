@@ -421,6 +421,8 @@ fs::path BrowseFolder(fs::path currentDir, bool& goBackToDrives, bool& quitApp) 
     goBackToDrives = false;
     quitApp = false;
     std::string statusMsg;
+    fs::path lastDir = LoadLastLocation();
+    bool hasLastDir = !lastDir.empty();
 
     while (true) {
         std::string listErr;
@@ -494,6 +496,9 @@ fs::path BrowseFolder(fs::path currentDir, bool& goBackToDrives, bool& quitApp) 
             std::cout << "\nУправление:\n";
             std::cout << "  [Вверх/Вниз] - выбор   [Enter] - открыть / выполнить\n";
             std::cout << "  [O] - открыть agy здесь   [N] - создать папку\n";
+            if (hasLastDir) {
+                std::cout << "  [L] - открыть agy в последнем месте\n";
+            }
             std::cout << "  [Backspace] - вверх   [D] - сменить диск   [Q / Esc] - выход\n";
 
             KeyAction action = ReadMenuKey();
@@ -521,6 +526,8 @@ fs::path BrowseFolder(fs::path currentDir, bool& goBackToDrives, bool& quitApp) 
                 }
             } else if (action == KeyAction::OpenAgy) {
                 return currentDir;
+            } else if (action == KeyAction::OpenLast && hasLastDir) {
+                return lastDir;
             } else if (action == KeyAction::NewFolder) {
                 fs::path created = CreateNewFolderPrompt(currentDir, statusMsg);
                 if (!created.empty() && fs::exists(created)) {
